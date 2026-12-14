@@ -146,12 +146,41 @@ jobs:
           }
           Get-ChildItem $canonicalDir
 
+      # imagemagick-v2: these runtime files are committed in the bundle (no build step
+      # produces them) and ship next to the plugin, so they are signed with
+      # it. The pins are the committed files; a changed or added .dll/.exe
+      # fails here instead of being signed or shipped unsigned: update the
+      # pins only after checking the new files.
+      - name: check committed Windows runtime files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64"
+          $product = "${{ env.PRODUCT_NAME }}"
+          $pins = [ordered]@{
+            'gsdll64.dll'  = 'c9254dfb95bf4a99a1f9f8d997b24be26c3d6e9d48faf66f5370ffc8a35966e3'
+            'gswin64.exe'  = '35256f3a75824204aae100eefc075c1d1ded66af99d8cf3bb5aba6e26ae06631'
+            'gswin64c.exe' = '5d8b5f5a79c0551ff885c4c83c8afa430efb44a45db49dee3d26cde8b57d398a'
+          }
+          foreach ($name in $pins.Keys) {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $name)).Hash.ToLowerInvariant()
+            if ($actual -cne $pins[$name]) { throw "$name does not match its pinned SHA-256: $actual" }
+            Write-Host "$name $actual"
+          }
+          $unexpected = @(Get-ChildItem -LiteralPath $dir -File | Where-Object {
+            $_.Extension -in '.dll', '.exe', '.4dx' -and $_.Name -ne "$product.4DX" -and -not $pins.Contains($_.Name) })
+          if ($unexpected.Count) { throw "unpinned Windows executables: $($unexpected.Name -join ', ')" }
+
       - name: upload unsigned windows binary
         id: unsigned
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/${{ env.PRODUCT_NAME }}.4DX
+          path: |
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/${{ env.PRODUCT_NAME }}.4DX
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/gsdll64.dll
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/gswin64.exe
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/gswin64c.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -172,17 +201,21 @@ jobs:
     permissions:
       contents: read
     outputs:
-      signed-sha256: ${{ steps.check.outputs.signed-sha256 }}
+      signed-manifest: ${{ steps.check.outputs.signed-manifest }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.sign-windows.outputs.signed-artifact-id }}
           path: signed-windows
           merge-multiple: true
-      - name: Bind signed ImageMagick.4DX to this run
+      - name: Bind signed ImageMagick.4DX and runtime files to this run
         id: check
         env:
-          SIGNED_FILE: ImageMagick.4DX
+          SIGNED_FILES: |
+            ImageMagick.4DX
+            gsdll64.dll
+            gswin64.exe
+            gswin64c.exe
           UNSIGNED_ARTIFACT_ID: ${{ needs.build-windows.outputs.artifact-id }}
           UNSIGNED_ARTIFACT_DIGEST: ${{ needs.build-windows.outputs.artifact-digest }}
         run: |
@@ -201,17 +234,20 @@ jobs:
           if bad or src.get("artifact_sha256", "").removeprefix("sha256:") != digest:
               raise SystemExit(f"evidence does not match this run: {bad or ['artifact_sha256']}")
           files = ev["files"]
-          if [f["path"] for f in files] != [env["SIGNED_FILE"]]:
-              raise SystemExit("evidence must cover exactly the one plugin file")
-          f = files[0]
-          signed = hashlib.sha256((root / "signed" / f["path"]).read_bytes()).hexdigest()
-          original = hashlib.sha256((root / "original" / f["path"]).read_bytes()).hexdigest()
-          if (signed != f["signed_sha256"] or original != f["original_sha256"]
-                  or f["signature"].get("valid") is not True or f["signature"].get("timestamped") is not True):
-              raise SystemExit("signed file does not match its verified evidence")
-          print(f"{f['path']}: {original} -> {signed}")
+          expected = [line.strip() for line in env["SIGNED_FILES"].splitlines() if line.strip()]
+          if sorted(f["path"] for f in files) != sorted(expected):
+              raise SystemExit("evidence must cover exactly the plugin and its runtime files")
+          manifest = []
+          for f in files:
+              signed = hashlib.sha256((root / "signed" / f["path"]).read_bytes()).hexdigest()
+              original = hashlib.sha256((root / "original" / f["path"]).read_bytes()).hexdigest()
+              if (signed != f["signed_sha256"] or original != f["original_sha256"]
+                      or f["signature"].get("valid") is not True or f["signature"].get("timestamped") is not True):
+                  raise SystemExit(f"{f['path']}: signed file does not match its verified evidence")
+              print(f"{f['path']}: {original} -> {signed}")
+              manifest.append(f"{signed}  winbuild/{f['path']}")
           with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"signed-sha256={signed}\n")
+              out.write("signed-manifest<<SIGNED_MANIFEST_EOF\n" + "\n".join(manifest) + "\nSIGNED_MANIFEST_EOF\n")
           PY
 
   build-macos:
@@ -249,13 +285,21 @@ jobs:
 
       - name: stage verified signed windows binary
         env:
-          SIGNED_FILE: ImageMagick.4DX
-          SIGNED_SHA256: ${{ needs.verify-signed-windows.outputs.signed-sha256 }}
+          SIGNED_FILES: |
+            ImageMagick.4DX
+            gsdll64.dll
+            gswin64.exe
+            gswin64c.exe
+          SIGNED_MANIFEST: ${{ needs.verify-signed-windows.outputs.signed-manifest }}
         run: |
           set -euo pipefail
           mkdir -p winbuild
-          cp "signed-windows/signed/$SIGNED_FILE" "winbuild/$SIGNED_FILE"
-          echo "$SIGNED_SHA256  winbuild/$SIGNED_FILE" | shasum -a 256 -c -
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            cp "signed-windows/signed/$f" "winbuild/$f"
+          done <<< "$SIGNED_FILES"
+          test "$(printf '%s\n' "$SIGNED_MANIFEST" | grep -c .)" -eq 4
+          printf '%s\n' "$SIGNED_MANIFEST" | shasum -a 256 -c -
 
       - name: import Developer ID certificate
         env:
@@ -385,6 +429,12 @@ jobs:
           lipo -info "${CONTENTS}/MacOS/gs" | grep -q "x86_64"
 
       - name: merge Windows binaries into the bundle
+        env:
+          SIGNED_FILES: |
+            ImageMagick.4DX
+            gsdll64.dll
+            gswin64.exe
+            gswin64c.exe
         run: |
           set -euo pipefail
           PRODUCT="${{ env.PRODUCT_NAME }}"
@@ -404,6 +454,15 @@ jobs:
 
           echo "Copying $SRC -> $BUNDLE/Contents/Windows64/${PRODUCT}.4DX"
           cp "$SRC" "$BUNDLE/Contents/Windows64/${PRODUCT}.4DX"
+
+          # replace the committed unsigned runtime files with the signed copies
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            [ "$f" = "${PRODUCT}.4DX" ] && continue
+            echo "Copying winbuild/$f -> $BUNDLE/Contents/Windows64/$f"
+            cp "winbuild/$f" "$BUNDLE/Contents/Windows64/$f"
+            cmp -s "winbuild/$f" "$BUNDLE/Contents/Windows64/$f"
+          done <<< "$SIGNED_FILES"
 
           echo "BUNDLE_PATH=$BUNDLE" >> "$GITHUB_ENV"
           ls -R "$BUNDLE/Contents"
